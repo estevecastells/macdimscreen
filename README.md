@@ -61,6 +61,15 @@ The app isn't notarized yet. If you downloaded it in a browser, the first time y
 
 **Uninstall:** run `~/Library/Application\ Support/MacDimScreen/uninstall.sh` (add `--purge` to also delete settings), then delete the app.
 
+### Homebrew
+
+Installs `MacDimScreen.app` (for the companion `dimd` daemon, run the one-line installer above):
+
+```sh
+brew tap estevecastells/tap
+brew install --cask --no-quarantine estevecastells/tap/macdimscreen
+```
+
 ## Command line
 
 ```sh
@@ -116,6 +125,8 @@ The schedule logic (`crates/dim-core`) has no OS calls and is fully unit-tested.
 - **[WebcamBright](https://github.com/estevecastells/webcam-bright)** — Auto exposure for your face instead of the window behind you on USB webcams
 - **[MacDetour](https://github.com/estevecastells/macdetour)** — Menu bar switch that routes only blocked IPs through your own SSH tunnel
 - **[Vroom](https://github.com/estevecastells/vroom)** — Record screen, camera and mic to your own Cloudflare R2 with instant share links (Loom alternative)
+
+Install any of these via Homebrew: `brew tap estevecastells/tap` ([homebrew-tap](https://github.com/estevecastells/homebrew-tap)).
 
 ## License
 
