@@ -13,7 +13,7 @@ use dim_core::protocol::Status;
 use dim_core::Config;
 use nightshift::{NightShift, State};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Targets at or above this are shown with Night Shift off: its warmest-to-
 /// coolest range ends at 6000 K, and off (≈6500 K) is the closer match.
@@ -21,14 +21,21 @@ const OFF_ABOVE_KELVIN: f64 = 6250.0;
 /// Don't re-send temperatures that differ by less than this.
 const KELVIN_TOLERANCE: f32 = 10.0;
 
-/// Display settings from before the daemon took over, restored on exit.
-/// Kept on disk until restored, so a crash doesn't make us "restore" our own state.
+/// Night Shift settings from before the daemon took over.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Original {
+pub struct OriginalNightShift {
     pub enabled: bool,
     pub mode: i32,
     pub strength: f32,
-    /// The Accessibility colour filter.
+}
+
+/// Display settings from before the daemon took over, restored on exit.
+/// Kept on disk until restored, so a crash doesn't make us "restore" our own state.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Original {
+    #[serde(flatten)]
+    pub night_shift: Option<OriginalNightShift>,
+    /// The Accessibility colour filter; only populated while Extra warmth is active.
     #[serde(default)]
     pub filter: Option<FilterState>,
 }
@@ -39,9 +46,10 @@ pub struct Daemon<N: NightShift> {
     cfg: Config,
     night_shift: Result<N, String>,
     filter: Option<BoxedFilter>,
-    /// We switched the colour tint on and haven't switched it off yet.
+    /// We switched the colour tint on and haven't restored the previous filter yet.
     tint_on: bool,
     original_path: Option<PathBuf>,
+    original: Original,
     status: Status,
     started: i64,
     /// Night Shift as last read or set.
@@ -90,9 +98,18 @@ impl<N: NightShift> Daemon<N> {
             uptime_s: 0.0,
             ticks: 0,
         };
-        let mut d =
-            Daemon { cfg, night_shift, filter, tint_on: false, original_path, status, started: now, applied: None };
-        d.remember_original();
+        let mut d = Daemon {
+            cfg,
+            night_shift,
+            filter,
+            tint_on: false,
+            original_path,
+            original: Original::default(),
+            status,
+            started: now,
+            applied: None,
+        };
+        d.load_or_remember_original();
         d
     }
 
@@ -110,47 +127,81 @@ impl<N: NightShift> Daemon<N> {
         Ok(())
     }
 
-    /// Save Night Shift's and the colour filter's pre-existing settings, unless a
-    /// previous run already did and never got to restore them.
-    fn remember_original(&mut self) {
-        let (Ok(ns), Some(path)) = (&self.night_shift, &self.original_path) else { return };
-        if path.exists() {
+    /// Load a snapshot left behind by a crashed run, or capture Night Shift's
+    /// pre-existing settings now. The colour filter is captured lazily only when
+    /// Extra warmth actually activates, so a user's own filter is never clobbered.
+    fn load_or_remember_original(&mut self) {
+        if let Some(path) = &self.original_path {
+            match std::fs::read_to_string(path) {
+                Ok(json) => match serde_json::from_str::<Original>(&json) {
+                    Ok(saved) => {
+                        self.original = saved;
+                        // A saved filter means a previous run left Extra warmth on;
+                        // mark it active so the next tick restores it if tint isn't wanted.
+                        self.tint_on = saved.filter.is_some();
+                    }
+                    Err(e) => log!("warning: ignoring unreadable {}: {e}", path.display()),
+                },
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => log!("warning: couldn't read {}: {e}", path.display()),
+            }
+        }
+        self.remember_night_shift(true);
+    }
+
+    /// Capture Night Shift's pre-existing settings if we haven't yet (e.g. if the
+    /// display was asleep at startup). Must run before we modify Night Shift.
+    fn remember_night_shift(&mut self, warn_on_err: bool) {
+        if self.original.night_shift.is_some() || self.original_path.is_none() {
             return;
         }
+        let Ok(ns) = &self.night_shift else { return };
         match ns.read() {
             Ok(s) => {
-                let filter = self.filter.as_ref().map(|f| f.read());
-                let original = Original { enabled: s.enabled, mode: s.mode, strength: s.strength, filter };
-                let json = serde_json::to_string(&original).expect("serializes");
-                if let Err(e) = std::fs::write(path, json) {
-                    log!("warning: couldn't save display settings to {}: {e}", path.display());
-                }
+                self.original.night_shift =
+                    Some(OriginalNightShift { enabled: s.enabled, mode: s.mode, strength: s.strength });
+                save_original(self.original_path.as_deref(), &self.original);
             }
-            Err(e) => log!("warning: couldn't read Night Shift settings: {e}"),
+            Err(e) if warn_on_err => log!("warning: couldn't read Night Shift settings: {e}"),
+            Err(_) => {}
         }
     }
 
     /// Put Night Shift and the colour filter back the way they were before the daemon started.
     pub fn restore(&mut self) -> Result<(), String> {
-        let (Ok(ns), Some(path)) = (&self.night_shift, &self.original_path) else { return Ok(()) };
-        let Ok(json) = std::fs::read_to_string(path) else { return Ok(()) };
-        let original: Original = serde_json::from_str(&json).map_err(|e| e.to_string())?;
-        if let (Some(f), Some(saved)) = (&self.filter, original.filter) {
-            f.write(saved);
+        if self.original_path.is_none() {
+            return Ok(());
         }
-        ns.set_strength(original.strength)?;
-        ns.set_mode(original.mode)?;
-        ns.set_enabled(original.enabled)?;
-        let _ = std::fs::remove_file(path);
+        if let Some(f) = &self.filter {
+            if let Some(saved) = self.original.filter.take() {
+                f.write(saved);
+                self.tint_on = false;
+                save_original(self.original_path.as_deref(), &self.original);
+            }
+        }
+        if let (Ok(ns), Some(saved)) = (&self.night_shift, self.original.night_shift) {
+            ns.set_strength(saved.strength)?;
+            ns.set_mode(saved.mode)?;
+            ns.set_enabled(saved.enabled)?;
+            self.original.night_shift = None;
+        }
+        save_original(self.original_path.as_deref(), &self.original);
         Ok(())
     }
 
-    /// Show the extra-warmth tint at `pct` percent, or switch it off. The filter
-    /// is only touched while the feature is in use, so a colour filter the user
-    /// set up themselves is left alone.
+    /// Show the extra-warmth tint at `pct` percent, or restore whatever colour
+    /// filter was active before. The filter is only touched while Extra warmth
+    /// is in use, so a colour filter the user set up themselves is left alone.
     fn apply_tint(&mut self, pct: f64) -> Option<f64> {
         let f = self.filter.as_ref()?;
         if pct >= MIN_TINT_PCT {
+            if !self.tint_on {
+                if self.original.filter.is_none() {
+                    self.original.filter = Some(f.read());
+                    save_original(self.original_path.as_deref(), &self.original);
+                }
+                self.tint_on = true;
+            }
             let want = FilterState {
                 enabled: true,
                 kind: colorfilter::TYPE_COLOR_TINT,
@@ -158,12 +209,13 @@ impl<N: NightShift> Daemon<N> {
                 intensity: (pct / 100.0).min(1.0),
             };
             f.write(want);
-            self.tint_on = true;
             Some(pct)
         } else {
             if self.tint_on {
-                f.write(FilterState { enabled: false, ..f.read() });
+                let prev = self.original.filter.take().unwrap_or_else(|| FilterState { enabled: false, ..f.read() });
+                f.write(prev);
                 self.tint_on = false;
+                save_original(self.original_path.as_deref(), &self.original);
             }
             None
         }
@@ -180,6 +232,7 @@ impl<N: NightShift> Daemon<N> {
         let wanted = (target.kelvin < OFF_ABOVE_KELVIN)
             .then(|| target.kelvin.clamp(NIGHT_SHIFT_MIN_KELVIN, NIGHT_SHIFT_MAX_KELVIN) as f32);
 
+        self.remember_night_shift(false);
         let result = match &self.night_shift {
             Ok(ns) => apply(ns, wanted),
             Err(e) => Err(e.clone()),
@@ -214,6 +267,30 @@ impl<N: NightShift> Daemon<N> {
     }
 }
 
+/// Persist the original display settings atomically, or delete the file once nothing
+/// remains to restore.
+fn save_original(path: Option<&Path>, original: &Original) {
+    let Some(path) = path else { return };
+    if original.night_shift.is_none() && original.filter.is_none() {
+        let _ = std::fs::remove_file(path);
+        return;
+    }
+    let write = || -> std::io::Result<()> {
+        if let Some(dir) = path.parent() {
+            if !dir.as_os_str().is_empty() {
+                std::fs::create_dir_all(dir)?;
+            }
+        }
+        let tmp = path.with_extension("json.tmp");
+        let json = serde_json::to_string(original).expect("serializes");
+        std::fs::write(&tmp, json)?;
+        std::fs::rename(tmp, path)
+    };
+    if let Err(e) = write() {
+        log!("warning: couldn't save display settings to {}: {e}", path.display());
+    }
+}
+
 /// Make Night Shift show `wanted` (None = off), changing only what differs, so
 /// it also re-asserts our setting if the user or macOS changed it.
 fn apply<N: NightShift>(ns: &N, wanted: Option<f32>) -> Result<State, String> {
@@ -232,7 +309,7 @@ fn apply<N: NightShift>(ns: &N, wanted: Option<f32>) -> Result<State, String> {
                 ns.set_mode(0)?;
                 s = ns.read()?;
             }
-            if (s.kelvin - k).abs() >= KELVIN_TOLERANCE {
+            if !s.kelvin.is_finite() || (s.kelvin - k).abs() >= KELVIN_TOLERANCE {
                 ns.set_kelvin(k)?;
                 s.kelvin = k;
             }
@@ -458,5 +535,214 @@ mod tests {
         let s = d.tick(0);
         assert!(!s.night_shift_available);
         assert_eq!(s.last_error.as_deref(), Some("no Night Shift"));
+    }
+
+    fn temp_original_path(name: &str) -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("dimd-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("original.json");
+        (dir, path)
+    }
+
+    #[test]
+    fn turning_off_tint_restores_users_color_filter() {
+        // User already had a grayscale filter enabled; disabling Extra warmth (sunrise/Off/Pause)
+        // must restore their filter rather than leaving macOS set to disabled Color Tint.
+        let user = FilterState { enabled: true, kind: 1, hue: 0.5, intensity: 0.8 };
+        let filter = FakeFilter(std::sync::Arc::new(std::sync::Mutex::new(user)));
+        let fake = Fake::new(false, 0, 6000.0);
+        let manual = |tint_pct| night_cfg(Mode::Manual { kelvin: 3400.0, dim_pct: 0.0, tint_pct });
+
+        let mut d = Daemon::new(manual(50.0), Ok(&fake), Some(Box::new(filter.clone())), None, 0);
+        d.tick(0);
+        assert_eq!(filter.read().kind, colorfilter::TYPE_COLOR_TINT);
+
+        d.set_config(manual(0.0)).unwrap();
+        d.tick(15);
+        assert_eq!(filter.read(), user);
+    }
+
+    #[test]
+    fn restore_leaves_user_color_filter_alone_when_tint_was_never_used() {
+        let (dir, path) = temp_original_path("untouched-filter");
+        let initial = FilterState { enabled: false, kind: 0, hue: 0.0, intensity: 0.25 };
+        let filter = FakeFilter(std::sync::Arc::new(std::sync::Mutex::new(initial)));
+        let fake = Fake::new(false, 1, 6000.0);
+
+        let mut d = Daemon::new(
+            night_cfg(Mode::Manual { kelvin: 3400.0, dim_pct: 0.0, tint_pct: 0.0 }),
+            Ok(&fake),
+            Some(Box::new(filter.clone())),
+            Some(path.clone()),
+            0,
+        );
+        d.tick(0);
+
+        // User turns on their own grayscale filter in System Settings while Extra warmth is off.
+        let user_later = FilterState { enabled: true, kind: 1, hue: 0.5, intensity: 0.8 };
+        filter.write(user_later);
+
+        fake.calls();
+        d.restore().unwrap();
+        assert_eq!(fake.calls(), ["strength 0.5", "mode 1", "enabled false"]);
+        assert_eq!(filter.read(), user_later, "restore must not clobber a filter MacDimScreen never touched");
+        assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn crash_with_tint_on_clears_tint_after_restart_in_daylight() {
+        let (dir, path) = temp_original_path("crash-tint");
+        let user = FilterState { enabled: false, kind: 1, hue: 0.5, intensity: 0.8 };
+        let filter = FakeFilter(std::sync::Arc::new(std::sync::Mutex::new(user)));
+        let fake = Fake::new(false, 1, 6000.0);
+
+        // First daemon enables Extra warmth, then exits uncleanly without calling restore().
+        {
+            let mut d = Daemon::new(
+                night_cfg(Mode::Manual { kelvin: 3400.0, dim_pct: 0.0, tint_pct: 50.0 }),
+                Ok(&fake),
+                Some(Box::new(filter.clone())),
+                Some(path.clone()),
+                0,
+            );
+            d.tick(0);
+            assert!(filter.read().enabled && filter.read().kind == colorfilter::TYPE_COLOR_TINT);
+        }
+
+        // After restart (e.g. next morning or in Off mode), the stuck tint must be cleared.
+        let mut restarted =
+            Daemon::new(night_cfg(Mode::Off), Ok(&fake), Some(Box::new(filter.clone())), Some(path.clone()), 3600);
+        restarted.tick(3600);
+        assert_eq!(filter.read(), user, "restarted daemon must clear a tint left on by a crashed run");
+
+        restarted.restore().unwrap();
+        assert_eq!(filter.read(), user);
+        assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn retries_capturing_original_night_shift_when_unavailable_at_startup() {
+        let (dir, path) = temp_original_path("retry-original");
+        // Display/Night Shift unavailable when the daemon starts (e.g. clamshell or waking up).
+        let fake = Fake::default();
+        let mut d = Daemon::new(
+            night_cfg(Mode::Manual { kelvin: 3400.0, dim_pct: 0.0, tint_pct: 0.0 }),
+            Ok(&fake),
+            None,
+            Some(path.clone()),
+            0,
+        );
+        d.tick(0);
+        assert!(!path.exists());
+
+        // Night Shift becomes available with the user's pre-existing schedule settings.
+        *fake.state.borrow_mut() = Some(State { enabled: false, mode: 1, kelvin: 6000.0, strength: 0.5 });
+        d.tick(15);
+        assert!(path.exists(), "original settings must be saved before modifying Night Shift");
+        assert_eq!(d.status().applied_kelvin, Some(3400.0));
+
+        fake.calls();
+        d.restore().unwrap();
+        assert_eq!(fake.calls(), ["strength 0.5", "mode 1", "enabled false"]);
+        assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn restores_color_filter_even_without_night_shift() {
+        let (dir, path) = temp_original_path("filter-no-ns");
+        let user = FilterState { enabled: true, kind: 1, hue: 0.5, intensity: 0.8 };
+        let filter = FakeFilter(std::sync::Arc::new(std::sync::Mutex::new(user)));
+        let cfg = night_cfg(Mode::Manual { kelvin: 3400.0, dim_pct: 0.0, tint_pct: 50.0 });
+
+        let mut d: Daemon<&Fake> =
+            Daemon::new(cfg, Err("no Night Shift".into()), Some(Box::new(filter.clone())), Some(path.clone()), 0);
+        d.tick(0);
+        assert_eq!(filter.read().kind, colorfilter::TYPE_COLOR_TINT);
+
+        d.restore().unwrap();
+        assert_eq!(filter.read(), user);
+        assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn crash_with_tint_on_preserves_original_across_night_restart() {
+        let (dir, path) = temp_original_path("crash-tint-night");
+        let user = FilterState { enabled: true, kind: 1, hue: 0.5, intensity: 0.8 };
+        let filter = FakeFilter(std::sync::Arc::new(std::sync::Mutex::new(user)));
+        let fake = Fake::new(false, 1, 6000.0);
+        let cfg = night_cfg(Mode::Manual { kelvin: 3400.0, dim_pct: 0.0, tint_pct: 50.0 });
+
+        // First daemon enables tint and crashes without restoring.
+        {
+            let mut d = Daemon::new(cfg.clone(), Ok(&fake), Some(Box::new(filter.clone())), Some(path.clone()), 0);
+            d.tick(0);
+            assert_eq!(filter.read().kind, colorfilter::TYPE_COLOR_TINT);
+        }
+
+        // Restarted daemon runs at night too; must keep the pre-crash user filter, not our tint.
+        let mut restarted = Daemon::new(cfg, Ok(&fake), Some(Box::new(filter.clone())), Some(path.clone()), 60);
+        restarted.tick(60);
+        assert_eq!(filter.read().kind, colorfilter::TYPE_COLOR_TINT);
+
+        restarted.restore().unwrap();
+        assert_eq!(filter.read(), user);
+        assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn restores_legacy_original_json_format() {
+        let (dir, path) = temp_original_path("legacy-json");
+        let user = FilterState { enabled: true, kind: 1, hue: 0.5, intensity: 0.8 };
+        let filter = FakeFilter(std::sync::Arc::new(std::sync::Mutex::new(FilterState {
+            enabled: true,
+            kind: colorfilter::TYPE_COLOR_TINT,
+            hue: colorfilter::TINT_HUE,
+            intensity: 0.5,
+        })));
+        let fake = Fake::new(true, 0, 3400.0);
+
+        // Exact JSON schema written by v0.1.2.
+        std::fs::write(
+            &path,
+            r#"{"enabled":false,"mode":1,"strength":0.5,"filter":{"enabled":true,"type":1,"hue":0.5,"intensity":0.8}}"#,
+        )
+        .unwrap();
+
+        let mut d =
+            Daemon::new(night_cfg(Mode::Auto), Ok(&fake), Some(Box::new(filter.clone())), Some(path.clone()), 0);
+        d.restore().unwrap();
+        assert_eq!(fake.calls(), ["strength 0.5", "mode 1", "enabled false"]);
+        assert_eq!(filter.read(), user);
+        assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn creates_missing_parent_directory_when_saving_original() {
+        let base = std::env::temp_dir().join(format!("dimd-nested-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let path = base.join("nested").join("original.json");
+        let fake = Fake::new(false, 1, 6000.0);
+
+        let mut d = Daemon::new(
+            night_cfg(Mode::Manual { kelvin: 3400.0, dim_pct: 0.0, tint_pct: 0.0 }),
+            Ok(&fake),
+            None,
+            Some(path.clone()),
+            0,
+        );
+        assert!(path.exists());
+        d.tick(0);
+        fake.calls();
+        d.restore().unwrap();
+        assert_eq!(fake.calls(), ["strength 0.5", "mode 1", "enabled false"]);
+        assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(base);
     }
 }
