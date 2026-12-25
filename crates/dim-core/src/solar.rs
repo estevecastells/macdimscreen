@@ -42,6 +42,10 @@ pub struct SunTimes {
 }
 
 /// Find sunrise and sunset in `[start, start + 24h)`, typically a local day.
+///
+/// If the sun rises in the window and is still up at `start + 24h` (high-latitude
+/// summer where sunset falls after local midnight), `sunset` is sought up to 24 h
+/// past `sunrise` so it pairs with that day's sunrise.
 pub fn sun_times(start: i64, latitude: f64, longitude: f64) -> SunTimes {
     const STEP: i64 = 600;
     let above = |t: i64| elevation_deg(t as f64, latitude, longitude) - HORIZON_DEG;
@@ -62,7 +66,76 @@ pub fn sun_times(start: i64, latitude: f64, longitude: f64) -> SunTimes {
         prev = next;
         t = next_t;
     }
+
+    // If the sun rose in this window but hadn't set again by `start + 24h`, any
+    // earlier `sunset` belonged to yesterday's daylight. Look ahead up to 24 h
+    // past `sunrise` for the matching sunset (or `None` if polar day has begun).
+    if let Some(r) = sunrise {
+        if sunset.is_none_or(|s| s < r) {
+            sunset = first_sunset_in(start + 86_400, r + 86_400, latitude, longitude);
+        }
+    }
+
     SunTimes { sunrise, sunset, up_at_start }
+}
+
+/// A continuous interval where the sun is above the horizon inside a scanned window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SolarSpan {
+    pub start: i64,
+    pub end: i64,
+    /// False if the sun was already above the horizon at the start of the window.
+    pub has_rise: bool,
+    /// False if the sun is still above the horizon at the end of the window.
+    pub has_set: bool,
+}
+
+/// Every continuous daylight interval in `[start, end]`, in chronological order.
+pub(crate) fn daylight_spans(start: i64, end: i64, latitude: f64, longitude: f64) -> Vec<SolarSpan> {
+    const STEP: i64 = 600;
+    let above = |t: i64| elevation_deg(t as f64, latitude, longitude) - HORIZON_DEG;
+
+    let mut spans = Vec::new();
+    let mut t = start;
+    let mut prev = above(t);
+    let mut open: Option<(i64, bool)> = (prev > 0.0).then_some((start, false));
+
+    while t < end {
+        let next_t = (t + STEP).min(end);
+        let next = above(next_t);
+        if prev <= 0.0 && next > 0.0 {
+            open = Some((bisect(t, next_t, &above), true));
+        } else if prev > 0.0 && next <= 0.0 {
+            if let Some((s, has_rise)) = open.take() {
+                spans.push(SolarSpan { start: s, end: bisect(t, next_t, &above), has_rise, has_set: true });
+            }
+        }
+        prev = next;
+        t = next_t;
+    }
+
+    if let Some((s, has_rise)) = open {
+        spans.push(SolarSpan { start: s, end, has_rise, has_set: false });
+    }
+    spans
+}
+
+/// First downward horizon crossing in `[start, end]`, if any.
+fn first_sunset_in(start: i64, end: i64, latitude: f64, longitude: f64) -> Option<i64> {
+    const STEP: i64 = 600;
+    let above = |t: i64| elevation_deg(t as f64, latitude, longitude) - HORIZON_DEG;
+    let mut t = start;
+    let mut prev = above(t);
+    while t < end {
+        let next_t = (t + STEP).min(end);
+        let next = above(next_t);
+        if prev > 0.0 && next <= 0.0 {
+            return Some(bisect(t, next_t, &above));
+        }
+        prev = next;
+        t = next_t;
+    }
+    None
 }
 
 /// Second-accurate crossing of zero between `lo` and `hi` (signs differ).
@@ -118,5 +191,21 @@ mod tests {
         assert!(june_svalbard.up_at_start && june_svalbard.sunrise.is_none() && june_svalbard.sunset.is_none());
         let june_antarctica = sun_times(day, -78.0, 0.0);
         assert!(!june_antarctica.up_at_start && june_antarctica.sunrise.is_none());
+    }
+
+    #[test]
+    fn post_midnight_sunset_pairs_with_todays_sunrise() {
+        // 2026-06-21, Reykjavik (64.15 N, 21.94 W), UTC+0: sun is still up at 00:00, sets ~00:03
+        // (ending yesterday's daylight), rises ~02:55, and sets again ~00:03 on 2026-06-22.
+        let s = sun_times(SOLSTICE_UTC, 64.15, -21.94);
+        assert!(s.up_at_start);
+        let rise = s.sunrise.expect("sun rises in Reykjavik on solstice");
+        let set = s.sunset.expect("sun sets after midnight in Reykjavik on solstice");
+        assert!(set > rise, "sunset ({set}) must follow sunrise ({rise})");
+        assert!(set >= SOLSTICE_UTC + 86_400, "sunset falls just after local midnight");
+        let (rh, rm) = hm(rise, 0);
+        let (sh, sm) = hm(set, 0);
+        assert!((rh * 60 + rm - (2 * 60 + 55)).abs() <= 5, "sunrise {rh}:{rm:02}");
+        assert!((sh * 60 + sm - 3).abs() <= 5, "sunset {sh}:{sm:02}");
     }
 }
